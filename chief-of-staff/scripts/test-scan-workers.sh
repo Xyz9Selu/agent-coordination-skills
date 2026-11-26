@@ -4,7 +4,8 @@
 # loadavg 文件，跑脚本几轮，断言它的事件行。只写临时目录，不碰真的 herdr、gh。
 #
 # 覆盖：只报本项目的 agent（主 checkout 与 worktree 都算，别的仓库、不在仓库里的只计数）；同项目另一个幕僚长报
-# COS-DUPLICATE 且只报一次、自己的 pane 不算、别的项目的幕僚长不算；整机负载 LOAD-HIGH / LOAD-OK（连续两轮才翻）。
+# COS-DUPLICATE 且只报一次、自己的 pane 不算、别的项目的幕僚长不算；同项目没名字的会话（用户自己开的）报 PEER-NEW /
+# PEER-TITLE / PEER-GONE，分同工作区 / 同项目，状态切换不报；整机负载 LOAD-HIGH / LOAD-OK（连续两轮才翻）。
 #
 # usage: test-scan-workers.sh     退出码 0 = 全过
 
@@ -55,8 +56,12 @@ PY
 agents "worker-1-a|working|wA:p1|$T/A-wt|" \
        "|idle|wA:self|$T/A|Me - CoS of A" \
        "|idle|wA:dup|$T/A|Ann - CoS of Acme" \
+       "|working|wA:peer|$T/A|Fix the leave list" \
+       "|idle|wC:far|$T/A-wt|Try the export" \
+       "|idle|wA:bye|$T/A|Short task" \
        "drafter|working|wB:p2|$T/B|" \
        "|idle|wB:p1|$T/B|Zoe - CoS of B" \
+       "|idle|wB:p7|$T/B|Other project peer" \
        "loose|idle|wX:p1|$T/nowhere|"
 echo "9.00 8.00 7.00 1/100 1" > "$T/loadavg"
 
@@ -64,10 +69,15 @@ PATH="$T/bin:$PATH" REPO="$T/A" INTERVAL=1 HEARTBEAT=0 WATCH_PRS=0 SELF_PANE=wA:
   LOADAVG_FILE="$T/loadavg" LOAD_WARN=4 "$here/scan-workers.sh" > "$T/out" 2>&1 &
 pid=$!
 sleep 4
-# 第二段：别的项目来了新 agent、本项目来了新 agent、负载降下来
+# 第二段：别的项目来了新 agent、本项目来了新 agent、负载降下来；同项目没名字的会话：一个换了标题、一个关了、
+# 一个新开（同工作区）
 agents "worker-1-a|working|wA:p1|$T/A-wt|" \
        "|idle|wA:self|$T/A|Me - CoS of A" \
        "|idle|wA:dup|$T/A|Ann - CoS of Acme" \
+       "|idle|wA:peer|$T/A|Drop the weight column" \
+       "|idle|wC:far|$T/A-wt|Try the export" \
+       "|working|wA:new|$T/A|Register an issue" \
+       "|idle|wB:p7|$T/B|Other project peer renamed" \
        "drafter|working|wB:p2|$T/B|" \
        "reviewer|idle|wB:p3|$T/B|" \
        "helper|idle|wA:p2|$T/A|" \
@@ -78,7 +88,7 @@ sleep 4
 kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
 
 has   "快照里有本项目 worktree 里的 worker"            'SCAN-READY agents: worker-1-a=working \|'
-has   "快照里别的项目 / 不在仓库里的只计数（3 个，1 个 working）" '其它项目 agent 3 个（working 1）'
+has   "快照里别的项目 / 不在仓库里的只计数（4 个，1 个 working）" '其它项目 agent 4 个（working 1）'
 hasnt "别的项目的 agent 名不出现"                        'drafter|reviewer|loose|Zoe'
 count "同项目另一个幕僚长报一次 COS-DUPLICATE"           'COS-DUPLICATE wA:dup' 1
 hasnt "自己的 pane 不算重复幕僚长"                       'COS-DUPLICATE wA:self'
@@ -86,6 +96,14 @@ has   "本项目主 checkout 里新来的 agent 报 AGENT-NEW"   'AGENT-NEW help
 count "负载越线报一次 LOAD-HIGH"                         'LOAD-HIGH load 9.00' 1
 count "负载回落报一次 LOAD-OK"                           'LOAD-OK load 0.50' 1
 hasnt "没有探测失败"                                     'PROBE-ERROR'
+has   "快照里列出同项目没名字的会话，分同工作区 / 同项目" 'peers: .*wA:peer（同工作区）「Fix the leave list」.*wC:far（同项目）「Try the export」'
+has   "同工作区新开的会话报 PEER-NEW"                   'PEER-NEW wA:new（同工作区）「Register an issue」'
+count "标题变了报一次 PEER-TITLE（防抖后）"              'PEER-TITLE wA:peer（同工作区）「Fix the leave list」→「Drop the weight column」' 1
+has   "关掉的会话报 PEER-GONE"                          'PEER-GONE wA:bye（同工作区）「Short task」'
+hasnt "标题没变的不报 PEER-TITLE"                        'PEER-TITLE wC:far'
+hasnt "幕僚长自己和另一个幕僚长不当 peer 报"            'PEER-[A-Z]+ wA:(self|dup)'
+hasnt "别的项目没名字的会话不报"                         'PEER-[A-Z]+ wB:'
+hasnt "只是状态在 working / idle 之间切不报"            'PEER-STATUS'
 
 # ---------- 迁移闸：每轮都算，状态没变就不再发、不再报 ----------
 # 仓库 G：main 上有迁移 0001，打开的 PR #7 新增 0002 <- 0001。假 gh 记下每次 POST。

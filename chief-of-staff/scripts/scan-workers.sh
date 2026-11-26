@@ -32,7 +32,8 @@
 #   LOAD_WARN=<核数>  整机 1 分钟负载高于它（连续两轮）报 LOAD-HIGH
 #
 # ── 事件，以及幕僚长该怎么反应 ────────────────────────────────────────────────────────────
-#   SCAN-READY     开始盯了：盯着哪些 agent、几个打开的 PR、main 在哪。核对名单是不是你以为的那些。
+#   SCAN-READY     开始盯了：盯着哪些 agent、同项目里还有哪些没名字的会话（peers）、几个打开的 PR、main 在哪。
+#                  核对名单是不是你以为的那些。
 #   HEARTBEAT      定时轻看一眼（默认每 5 分钟轻看，事件来了再全查；用户定的节奏）。行里带当前状态
 #                  一览；没有别的事件就不必做什么，有异常（某个 working 很久不动之类）再去读那个 pane。
 #   AGENT-NEW      本项目出现了一个新的有名字的 agent。是你起的就核它送达了没有；不是你起的，弄清是谁的。
@@ -41,6 +42,11 @@
 #                  做完一步或在等人：读回它说了什么，该回话就回话。
 #                  看不清的：agy 接口报错停住只报成 idle（和做完分不出）、pane 被滚上去时的新权限框（读的是
 #                  visible）——见 patrol.md「事件流」的「它看不清的东西」。
+#   PEER-NEW / PEER-TITLE / PEER-GONE   本项目里**没有名字**的会话（用户自己开的、别的会话起的）开了、换了标题、关了。
+#                  标「同工作区」（和 SELF_PANE 在同一个 herdr workspace）或「同项目」。标题≈它正在做的事，换标题
+#                  连续两轮一致才报；working / idle 来回切不报。它们不归你管，放在注意范围里：派活前查它占了哪些
+#                  Issue、在动哪些分支；它合进 main 后核有没有冲掉别人的改动、弄红测试、和你的 worker 撞迁移号。
+#                  要协调就发消息问它，要拍板的问用户，不替它做主。见 SKILL.md「注意范围」。
 #   AGENT-PROMPT   画面上有权限 / 确认框，**不防抖，立刻报**。去看框里问的是什么；在授权范围内就替用户点，
 #                  否则转给用户。
 #   PR-NEW / PR-STATE / PR-LEFT   新 PR、draft↔ready、PR 离开 open 列表（附现在的状态：MERGED / CLOSED）。
@@ -67,7 +73,9 @@
 #   权限框是要人动手的，不防抖。
 # · 心跳：Monitor 没事件就不会叫醒幕僚长，「没事件」和「脚本挂了」分不出来；心跳把两者分开，也给轻看定了节奏。
 # · 撞号只把 herdr agent 所在的、属于 REPO 的 worktree 交给 scan-collisions.sh，不扫本机所有 worktree。
-# · 只报本项目的 agent：herdr 的 agent 列表是整台机器的，曾混进别的项目的 agent（见 HISTORY #38）。项目按 git common
+# · 只报本项目的 agent：herdr 的 agent 列表是整台机器的，曾混进别的项目的 agent（见 HISTORY #38）。
+# · 本项目没名字的会话也报（开 / 关 / 换标题）：同项目的别的会话占过 Issue、撞过迁移号、合并时冲掉过文件，
+#   之前只计个数，幕僚长看不见（见 HISTORY #45）。项目按 git common
 #   dir 判，不按幕僚长标题里的项目简称（简称是随手起的，会重、会变）。
 # · 负载报整机的：两个项目的幕僚长抢同一批核，谁的 worker 列表里都看不见对方（见 HISTORY #38）。
 # · 仓库路径、目录都从环境变量来，不写死某个仓库；main 前进单独成事件。
@@ -95,7 +103,7 @@ gate_on=0
 
 STATE=$(mktemp -d) || exit 9
 trap 'rm -rf "$STATE"' EXIT
-declare -A reported pending pending_n prompt_on probe_err cos_on proj_of
+declare -A reported pending pending_n prompt_on probe_err cos_on proj_of peer_title peer_pend peer_n peer_scope
 first=1
 last_beat=$(date +%s)
 main_sha=""
@@ -142,7 +150,7 @@ import json,sys
 for a in json.load(sys.stdin)["result"]["agents"]:
     f=[a.get("name") or "", a["agent_status"], a["pane_id"], a.get("cwd") or "", a.get("terminal_title_stripped") or ""]
     print("\x1f".join(x.replace("\x1f"," ").replace("\n"," ") for x in f))' <<<"$agents_json" 2>/dev/null)
-    declare -A seen=() cos_seen=()
+    declare -A seen=() cos_seen=() peer_seen=()
     for row in "${rows[@]}"; do
       IFS=$'\x1f' read -r name status pane cwd title <<<"$row"
       # 别的项目（或不在任何仓库里）的 agent：只计数，不报、不看画面
@@ -157,7 +165,29 @@ for a in json.load(sys.stdin)["result"]["agents"]:
         [ "${cos_on[$pane]:-0}" = 1 ] || emit "COS-DUPLICATE $pane「$title」cwd=$cwd 和你是同一个项目：停止发牌，问用户要不要停掉它"
         cos_on[$pane]=1
       fi
-      [ -n "$name" ] || continue
+      # 同项目没名字的会话（用户自己开的、别的会话起的）：放在注意范围里，只报开、关、换标题（标题≈它在做的事）。
+      # 状态在 working / idle 之间切太频繁，不报。自己的 pane 和另一个幕僚长不在这里报。
+      if [ -z "$name" ]; then
+        [ "$pane" = "$SELF_PANE" ] && continue
+        [[ "$title" == *" - CoS of "* ]] && continue
+        peer_seen[$pane]=1
+        scope=同项目; [ -n "$SELF_PANE" ] && [ "${pane%%:*}" = "${SELF_PANE%%:*}" ] && scope=同工作区
+        peer_scope[$pane]=$scope
+        if [ -z "${peer_title[$pane]+x}" ]; then
+          [ $first = 1 ] || emit "PEER-NEW $pane（$scope）「$title」status=$status cwd=$cwd"
+          peer_title[$pane]=$title; peer_pend[$pane]=""; peer_n[$pane]=0
+        elif [ "$title" = "${peer_title[$pane]}" ]; then
+          peer_pend[$pane]=""; peer_n[$pane]=0
+        else
+          if [ "$title" = "${peer_pend[$pane]}" ]; then peer_n[$pane]=$(( ${peer_n[$pane]} + 1 ))
+          else peer_pend[$pane]=$title; peer_n[$pane]=1; fi
+          if [ "${peer_n[$pane]}" -ge 2 ]; then
+            emit "PEER-TITLE $pane（$scope）「${peer_title[$pane]}」→「$title」status=$status"
+            peer_title[$pane]=$title; peer_pend[$pane]=""; peer_n[$pane]=0
+          fi
+        fi
+        continue
+      fi
       seen[$name]=1
       # 属于 REPO 的 linked worktree 交给撞号扫描（主 checkout 本身不算：那是幕僚长自己站的地方）
       if [ -n "$cwd" ] && top=$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null) && [ "$top" != "$REPO" ] \
@@ -194,7 +224,13 @@ for a in json.load(sys.stdin)["result"]["agents"]:
       fi
     done
     for p in "${!cos_on[@]}"; do [ -n "${cos_seen[$p]:-}" ] || unset "cos_on[$p]"; done
-    unset seen cos_seen
+    for p in "${!peer_title[@]}"; do
+      if [ -z "${peer_seen[$p]:-}" ]; then
+        emit "PEER-GONE $p（${peer_scope[$p]}）「${peer_title[$p]}」"
+        unset "peer_title[$p]" "peer_pend[$p]" "peer_n[$p]" "peer_scope[$p]"
+      fi
+    done
+    unset seen cos_seen peer_seen
   else
     probe_fail herdr "herdr agent list failed: $(head -c 200 <<<"$agents_json")"
   fi
@@ -282,7 +318,9 @@ for a in json.load(sys.stdin)["result"]["agents"]:
     local a s=""
     for a in "${!reported[@]}"; do s+="$a=${reported[$a]} "; done
     local n; n=$(grep -c . "$STATE/prs.old" 2>/dev/null)
-    echo "agents: ${s:-（无）}| 其它项目 agent $others 个（working $others_working）| load ${load:-?}/${ncpu} 核 | open PRs: ${n:-?} | $BASE ${main_sha:0:8} | 撞号 $(grep -c '🔴' <<<"$collisions") | 迁移闸 $([ $gate_on = 1 ] && echo 开 || echo 关)"
+    local q="" p
+    for p in $(printf '%s\n' "${!peer_title[@]}" | sort); do q+="$p（${peer_scope[$p]}）「${peer_title[$p]}」 "; done
+    echo "agents: ${s:-（无）}| peers: ${q:-（无）}| 其它项目 agent $others 个（working $others_working）| load ${load:-?}/${ncpu} 核 | open PRs: ${n:-?} | $BASE ${main_sha:0:8} | 撞号 $(grep -c '🔴' <<<"$collisions") | 迁移闸 $([ $gate_on = 1 ] && echo 开 || echo 关)"
   }
   if [ $first = 1 ]; then
     emit "SCAN-READY $(overview)"

@@ -30,6 +30,7 @@
 #   WATCH_PRS=1    0 = 不调 gh：不出 PR-* 事件，撞号只扫 worker 的 worktree（开头说一次）
 #   SELF_PANE=$HERDR_PANE_ID  幕僚长自己的 pane，查重复幕僚长时排除它；为空就不查（开头说一次）
 #   LOAD_WARN=<核数>  整机 1 分钟负载高于它（连续两轮）报 LOAD-HIGH
+#   AUTO_CONTINUE=1  agent 因断网停住（AGENT-NETERR）时自动补发 `continue`，条件见下；0 = 只报不发
 #
 # ── 事件，以及幕僚长该怎么反应 ────────────────────────────────────────────────────────────
 #   SCAN-READY     开始盯了：盯着哪些 agent、同项目里还有哪些没名字的会话（peers）、几个打开的 PR、main 在哪。
@@ -64,6 +65,17 @@
 #   LOAD-HIGH / LOAD-OK  整机负载连续两轮高于 / 回到 LOAD_WARN 以下，附本项目与其它项目各有几个 working。负载是
 #                  整台机器的，别的项目的 worker 也在里面：高着就先别起新 worker、别让自己的 worker 开重活；
 #                  别的项目的 agent 不归你动。
+#   AGENT-NETERR   本项目的 agent 画面最后几行是 `API Error` + `Can't reach` / `EAI_AGAIN` / `connection`，且状态不是
+#                  working：断网后重试用完、回合结束，herdr 把它报成 done / idle，和做完分不出。**同一次停住只报一次**，
+#                  恢复成 working 后才重新武装。附那一行。AUTO_CONTINUE=1 时脚本会自己补发（见 AGENT-NUDGED），
+#                  幕僚长不用急着敲 continue；看这一行是不是真断网、网通了没有；补发条件不满足（见下）的才轮到你。
+#   AGENT-NUDGED   脚本往这个 agent 的输入框发了 `continue` + Enter。**全部满足才发**：这一轮 `git fetch` 是通的（和
+#                  PROBE-OK / PROBE-ERROR 同一个判断）；画面上没有权限 / 确认框（AGENT-PROMPT 同一个判断，Enter 会替它点
+#                  Yes）；输入框是空的、也没有面板盖着（herdr-agents §2「别往有人在打字的输入框里发」同一个判法）；
+#                  同一次停住最多补发 2 次，两次之间至少隔 2 轮。补发后读回它是不是接着干了；补发 2 次还停着就是
+#                  真断了很久或别的问题，去看画面、问用户。这是对「Claude Code 2.1.334 上 EAI_AGAIN 重试用完会结束
+#                  回合（另在 settings 里设了 CLAUDE_CODE_MAX_RETRIES=15）」的适应，见 HISTORY #49；推翻条件：升级
+#                  后重测，断网几分钟，回合不再结束。
 #   PROBE-ERROR    某个探测失败（herdr / gh / git fetch / 撞号扫描或迁移闸退出 9）。**失败不吞掉**，但同一个错误只在
 #                  第一次出现时报一行；PROBE-OK 表示它恢复了。没恢复之前，这一项的「没事件」不是「没变化」。
 #
@@ -103,6 +115,9 @@ gate_on=0
 
 STATE=$(mktemp -d) || exit 9
 trap 'rm -rf "$STATE"' EXIT
+AUTO_CONTINUE=${AUTO_CONTINUE:-1}
+declare -A neterr_on nudge_n nudge_round nudge_pane
+round=0
 declare -A reported pending pending_n prompt_on probe_err cos_on proj_of peer_title peer_pend peer_n peer_scope
 first=1
 last_beat=$(date +%s)
@@ -133,6 +148,15 @@ screen_tail() {  # 画面最后三行有内容的，去掉 TUI 的装饰行
     | tail -3 | tr '\n' ' ' | cut -c1-260
 }
 
+input_empty() {  # 0 = 输入框是空的（暗色灰字建议不算；面板盖着不算空）。判法同 herdr-agents/scripts/deliver-when-idle.sh
+  local screen box
+  screen=$(herdr pane read "$1" --source visible --format ansi 2>/dev/null)
+  perl -pe 's/\e\[[0-9;]*m//g' <<<"$screen" | grep -aq 'Esc to close' && return 1
+  box=$(printf '%s\n' "$screen" | grep -a '❯' | tail -1 \
+    | perl -CSD -Mutf8 -pe 's/\e\[2m.*?\e\[0m//g; s/\e\[[0-9;]*m//g; s/^.*?❯\s*//; s/\s+$//')
+  [ -z "$box" ]
+}
+
 [ -z "$MIGRATION_DIR$ADR_DIR" ] && emit "ℹ 没设 MIGRATION_DIR / ADR_DIR：不扫撞号"
 [ "$WATCH_PRS" = 1 ] || emit "ℹ WATCH_PRS=0：不盯 PR，撞号只扫 worker 的 worktree"
 [ -n "$SELF_PANE" ] || emit "ℹ 没有 SELF_PANE / HERDR_PANE_ID：认不出自己，不查重复幕僚长"
@@ -140,7 +164,8 @@ screen_tail() {  # 画面最后三行有内容的，去掉 TUI 的装饰行
 
 while true; do
   # ---------- herdr agents ----------
-  worktrees=()
+  round=$((round + 1))
+  worktrees=(); nudge_cand=()
   others=0; others_working=0; ours_working=0
   if agents_json=$(herdr agent list 2>&1); then
     probe_ok herdr
@@ -216,11 +241,26 @@ for a in json.load(sys.stdin)["result"]["agents"]:
       else
         prompt_on[$name]=0
       fi
+      # 断网停住：画面最后几行有 API Error + 断网字样、状态不是 working。同一次停住只报一次，working 后才重新武装
+      neterr_line=""
+      if [ "$status" != working ]; then
+        neterr_line=$(grep -v '^\s*$' <<<"$scr" | tail -8 | grep -E 'API Error' | grep -iE "Can't reach|EAI_AGAIN|connection" \
+          | tail -1 | sed 's/^[ ●⏺]*//' | cut -c1-200)
+      fi
+      if [ -n "$neterr_line" ]; then
+        [ "${neterr_on[$name]:-0}" = 1 ] || emit "AGENT-NETERR $name ($pane) status=$status | $neterr_line"
+        neterr_on[$name]=1
+        nudge_cand+=("$name"); nudge_pane[$name]=$pane
+      else
+        [ "$status" = working ] && neterr_on[$name]=0
+        # 画面上断网字样都没了 = 这次停住过去了，补发计数清零（补发后重试中的画面还带 Can't reach，不清）
+        grep -qE "API Error|Can't reach|EAI_AGAIN" <<<"$scr" || nudge_n[$name]=0
+      fi
     done
     for name in "${!reported[@]}"; do
       if [ -z "${seen[$name]:-}" ]; then
         emit "AGENT-GONE $name (no longer in herdr agent list; last status ${reported[$name]})"
-        unset "reported[$name]" "pending[$name]" "pending_n[$name]" "prompt_on[$name]"
+        unset "reported[$name]" "pending[$name]" "pending_n[$name]" "prompt_on[$name]" "neterr_on[$name]" "nudge_n[$name]" "nudge_round[$name]" "nudge_pane[$name]"
       fi
     done
     for p in "${!cos_on[@]}"; do [ -n "${cos_seen[$p]:-}" ] || unset "cos_on[$p]"; done
@@ -259,6 +299,19 @@ for a in json.load(sys.stdin)["result"]["agents"]:
     main_sha=$sha
   else
     probe_fail main "no $BASE in $REPO"
+  fi
+
+  # ---------- 断网停住的自动续跑（要用这一轮的 fetch 结果，所以放在它后面） ----------
+  if [ "$AUTO_CONTINUE" = 1 ] && [ -z "${probe_err[fetch]:-}" ]; then
+    for name in "${nudge_cand[@]}"; do
+      [ "${prompt_on[$name]:-0}" = 1 ] && continue
+      [ "${nudge_n[$name]:-0}" -ge 2 ] && continue
+      [ -n "${nudge_round[$name]:-}" ] && [ $(( round - nudge_round[$name] )) -lt 2 ] && continue
+      input_empty "${nudge_pane[$name]}" || continue
+      herdr agent prompt "$name" continue --wait --until working --timeout 20000 >/dev/null 2>&1; rc=$?
+      nudge_n[$name]=$(( ${nudge_n[$name]:-0} + 1 )); nudge_round[$name]=$round
+      emit "AGENT-NUDGED $name (${nudge_pane[$name]}) sent continue (${nudge_n[$name]}/2) rc=$rc"
+    done
   fi
 
   # ---------- 打开的 PR ----------

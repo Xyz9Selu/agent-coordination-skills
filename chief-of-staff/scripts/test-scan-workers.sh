@@ -3,6 +3,9 @@
 # scan-workers.sh 的多项目行为：在临时目录里造两个仓库、一个假的 herdr（读一个 JSON 文件当 agent 列表）、一个假的
 # loadavg 文件，跑脚本几轮，断言它的事件行。只写临时目录，不碰真的 herdr、gh。
 #
+# 另有断网停住（AGENT-NETERR / AGENT-NUDGED）：画面有 API Error 报一次并补发 continue、fetch 不通 / 有权限框 / 输入框有字 /
+# AUTO_CONTINUE=0 不补发、补发次数上限、working 时不报。
+#
 # 覆盖：只报本项目的 agent（主 checkout 与 worktree 都算，别的仓库、不在仓库里的只计数）；同项目另一个幕僚长报
 # COS-DUPLICATE 且只报一次、自己的 pane 不算、别的项目的幕僚长不算；同项目没名字的会话（用户自己开的）报 PEER-NEW /
 # PEER-TITLE / PEER-GONE，分同工作区 / 同项目，状态切换不报；整机负载 LOAD-HIGH / LOAD-OK（连续两轮才翻）。
@@ -36,7 +39,12 @@ cat > "$T/bin/herdr" <<EOF
 #!/usr/bin/env bash
 case "\$1 \$2" in
   "agent list") cat "$T/agents.json" ;;
-  "pane read")  echo "some screen" ;;
+  "pane read")  # 有 \$T/screen.<pane，冒号换成下划线> 就读它（\\e 在文件里写成真 ESC）；不带 --format ansi 时去掉颜色码
+    f="$T/screen.\${3//:/_}"
+    if [ -f "\$f" ]; then
+      if [[ " \$* " == *" ansi "* ]]; then cat "\$f"; else sed 's/\x1b\[[0-9;]*m//g' "\$f"; fi
+    else echo "some screen"; fi ;;
+  "agent prompt") echo "\$3 \$4" >> "$T/prompts" ;;
   *) exit 1 ;;
 esac
 EOF
@@ -156,6 +164,67 @@ hasnt "迁移闸：没有探测失败"                              'PROBE-ERROR
 gate_run MERGE_GATE=0
 hasnt "MERGE_GATE=0：不出 GATE"                           'GATE #'
 if [ -s "$T/posts" ]; then bad "MERGE_GATE=0：不该发状态"; else ok "MERGE_GATE=0：一条状态都不发"; fi
+
+# ---------- 断网停住：AGENT-NETERR 与自动续跑 ----------
+# 画面：报错那行 + 输入框里 Claude Code 的暗色灰字建议（不算有人在打字）
+ESC=$(printf '\033')
+git -c init.defaultBranch=main init -q "$T/N"           # 仓库 N：origin 指向不存在的地方，git fetch 必败
+git -C "$T/N" -c user.name=t -c user.email=t@t commit -q --allow-empty -m init
+git -C "$T/N" remote add origin "$T/no-such-origin.git"
+errscreen() {  # $1 = pane 文件名里的名字；其余参数：附加在报错画面前面的行
+  local p=$1; shift
+  { for l in "$@"; do echo "$l"; done
+    echo "● API Error: Can't reach the API server — check your internet or DNS (EAI_AGAIN)"
+    echo "❯ ${ESC}[2mResend your message to try again${ESC}[0m"; } > "$T/screen.$p"
+}
+net_run() {  # net_run <repo> <秒数> [额外环境变量...]；agent 状态和画面事先摆好；输出在 $T/out，prompts 在 $T/prompts
+  local repo=$1 secs=$2; shift 2
+  rm -f "$T/prompts"
+  env PATH="$T/bin:$PATH" REPO="$repo" INTERVAL=1 HEARTBEAT=0 WATCH_PRS=0 SELF_PANE=me \
+    LOADAVG_FILE="$T/loadavg" LOAD_WARN=99 "$@" "$here/scan-workers.sh" > "$T/out" 2>&1 &
+  pid=$!
+  sleep "$secs"
+  kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+}
+nprompts() { if [ -f "$T/prompts" ]; then grep -c . "$T/prompts"; else echo 0; fi; }
+
+errscreen wN_p1
+agents "nw|done|wN:p1|$T/A|"
+net_run "$T/A" 7
+count "断网：画面有 API Error 报一次 AGENT-NETERR（带那一行）" "AGENT-NETERR nw \\(wN:p1\\) status=done \\| API Error: Can't reach.*EAI_AGAIN" 1
+count "断网：fetch 通、框空、没权限框时补发，上限 2 次" 'AGENT-NUDGED nw .*\(./2\)' 2
+has   "断网：补发的第 2 次是 (2/2)"                        'sent continue \(2/2\)'
+if [ "$(nprompts)" = 2 ] && ! grep -qv '^nw continue$' "$T/prompts"; then ok "断网：往它发了两次 continue，不多不少"; else bad "断网：prompts 应是两行 'nw continue'：$(cat "$T/prompts" 2>/dev/null)"; fi
+
+agents "nw|done|wN:p1|$T/N|"        # agent 站在 N 里：本项目的 agent，但 fetch 必败
+net_run "$T/N" 5
+has   "fetch 不通：仍报 AGENT-NETERR"                    'AGENT-NETERR nw'
+has   "fetch 不通：探测失败照报"                           'PROBE-ERROR fetch'
+hasnt "fetch 不通：不补发"                                'AGENT-NUDGED'
+[ "$(nprompts)" = 0 ] && ok "fetch 不通：没有往输入框发东西" || bad "fetch 不通：不该发 prompt"
+agents "nw|done|wN:p1|$T/A|"
+
+errscreen wN_p1 "Do you want to proceed?" "❯ 1. Yes"
+net_run "$T/A" 4
+has   "有权限框：照报 AGENT-NETERR"                       'AGENT-NETERR nw'
+has   "有权限框：照报 AGENT-PROMPT"                       'AGENT-PROMPT nw'
+hasnt "有权限框：不补发"                                  'AGENT-NUDGED'
+[ "$(nprompts)" = 0 ] && ok "有权限框：没有按 Enter 替它点 Yes" || bad "有权限框：不该发 prompt"
+
+{ echo "● API Error: Can't reach the API server — check your internet or DNS (EAI_AGAIN)"; echo "❯ half typed note"; } > "$T/screen.wN_p1"
+net_run "$T/A" 4
+has   "输入框里有字：照报 AGENT-NETERR"                   'AGENT-NETERR nw'
+hasnt "输入框里有字：不补发"                              'AGENT-NUDGED'
+
+errscreen wN_p1
+net_run "$T/A" 4 AUTO_CONTINUE=0
+has   "AUTO_CONTINUE=0：照报 AGENT-NETERR"                'AGENT-NETERR nw'
+hasnt "AUTO_CONTINUE=0：不补发"                           'AGENT-NUDGED'
+
+agents "nw|working|wN:p1|$T/A|"
+net_run "$T/A" 3
+hasnt "状态是 working（还在重试）：不报 AGENT-NETERR"       'AGENT-NETERR'
+agents "nw|done|wN:p1|$T/A|"
 
 echo "---- $pass 过，$fail 败"
 [ $fail = 0 ] || { echo "---- 脚本输出："; cat "$T/out"; exit 1; }

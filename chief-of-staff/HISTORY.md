@@ -564,3 +564,25 @@ working / idle 来回切不报（太频繁）；快照列出 peers。SKILL.md �
 一段，带越界判据。
 
 **推翻条件**：自己修的 PR 出了要返工的问题，或者上下文因此明显吃紧。
+
+## #49 · 巡检认得出「断网停住」并自动续跑（用户 2026-12-03 定）
+
+**观测**：smart-manu-ops 的幕僚长会话 a91b05ba 三周里（11-11 → 12-02）因断网停住 13 次，用户补敲 `continue` 6 次，worker
+至少 3 批要人去叫回。用户用手机热点上网，常断。停住时 herdr 的 `agent_status` 报 `done` / `idle`，和正常做完一模一样，
+`scan-workers.sh` 只会报一条 `AGENT-STATUS`，没人认得出是断网。
+
+**调研**（2026-12-03，Claude Code 2.1.334，报告 `~/.local/state/dispatch/smart-manu-ops/research-dns-zsh-compact-2026-12-02.md`
+「问题 1」，全是实测）：重试默认 10 次、指数退避，DNS 立刻失败时 163 秒后回合结束，真实会话里 266–295 秒；网在窗口内恢复，回合会
+自己做完。`CLAUDE_CODE_MAX_RETRIES` 上限 15（设 50 也压成 15），约撑到 8 分钟；`RETRY_WATCHDOG` 能撑约 3 小时，但文档说它只管容量
+错误、且撞上用量上限会一直等，没采用。停住时画面是 `API Error: Can't reach the API server … (EAI_AGAIN)`，会话 jsonl 末条带
+`isApiErrorMessage: true`、`apiError: "connection_failed"`。往输入框发 `continue` 实测一次：网没通时只是再等一轮再报错，网通后接着
+做完，已执行的工具没有重跑（失败那次请求没收到回复，工具调用不会执行）。风险：画面上是权限框时 Enter 会替它点 Yes；它其实还在
+重试时发会多出一轮 continue。
+
+**改动**：`scan-workers.sh` 加 `AGENT-NETERR`（画面最后几行有 `API Error` + `Can't reach` / `EAI_AGAIN` / `connection`、状态不是
+working，同一次停住报一次，working 后重新武装）和 `AGENT-NUDGED`（`AUTO_CONTINUE=1` 默认开：这一轮 `git fetch` 通、无权限框、输入框空，
+才发 `continue`，同一次停住最多 2 次、两次间隔至少 2 轮）；文件头事件表、`patrol.md`「它看不清的东西」同步；
+`test-scan-workers.sh` 补测试。settings 里另设了 `CLAUDE_CODE_MAX_RETRIES=15`。
+
+**推翻条件**：升级 Claude Code 后重测——断网几分钟，回合不再结束（或 herdr 把它报成 `blocked` / 别的状态），就删
+`AGENT-NETERR` / `AUTO_CONTINUE`。

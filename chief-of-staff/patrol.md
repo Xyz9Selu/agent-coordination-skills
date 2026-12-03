@@ -27,9 +27,14 @@ Claude Code 的跨 session 消息会被扣留、超时静默丢弃（`herdr-agen
 - `AGENT-STATUS` 来自 herdr 的 `agent_status`。agy 接口报错停住（`⚠ Internal error encountered`）读作 `idle`，
   和「做完在等」是同一个事件（`herdr-agents` §3 陷阱 ③a）。所以 agy 的 working→idle 每次都读 `recent` 的底部，
   看有没有那行报错。
+- claude kind 断网重试用完、停在 `API Error: Can't reach the API server …（EAI_AGAIN）` 上，herdr 也报 `done` /
+  `idle`，和做完分不出。现在由 `AGENT-NETERR` 认出来（读画面最后几行），`AUTO_CONTINUE=1`（默认）时脚本还会自己补发
+  `continue`、报 `AGENT-NUDGED`。这是「Claude Code 2.1.334 上 EAI_AGAIN 重试用完会结束回合（另在 settings 里设了
+  `CLAUDE_CODE_MAX_RETRIES=15`）」的适应，见 HISTORY #49。
 - `AGENT-PROMPT` 和事件里附的画面读的是 `--source visible`。pane 被人滚上去过，`visible` 就冻在旧画面上
   （`herdr-agents` §3 陷阱 ④b），新弹出的权限框读不到。
 - 推翻条件：herdr 的 agy 规则把接口报错判成 `blocked`，删第一条；脚本改读不受滚动影响的来源，删第二条。
+  `AGENT-NETERR` 那条：升级后重测，断网几分钟，回合不再结束，就删它和 `AUTO_CONTINUE`。
 
 **收到 `AGENT-STATUS` 时怎么掂量**（一夜 39 次叫醒的归类，见 HISTORY #24）：有用的几乎都是**进入「等人」**——做完
 等验收、排队消息没被取、接口报错停住；噪音是新提交、从等待回到干活、以及**停着等它自己起的测试 / 构建跑完**（agy

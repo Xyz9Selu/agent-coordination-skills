@@ -27,6 +27,7 @@
 #   INTERVAL=90    轮询间隔（秒）
 #   HEARTBEAT=300  心跳间隔（秒）；0 = 不出心跳
 #   DEFAULT_REMOTE=origin  DEFAULT_BRANCH=main
+#   EXTRA_REFS     撞号扫描另外当作来源扫的 ref，空格分隔（例如基准是 dev 时设 `origin/main`：main 上有 dev 没有的迁移 / ADR 也算一方）
 #   WATCH_PRS=1    0 = 不调 gh：不出 PR-* 事件，撞号只扫 worker 的 worktree（开头说一次）
 #   SELF_PANE=$HERDR_PANE_ID  幕僚长自己的 pane，查重复幕僚长时排除它；为空就不查（开头说一次）
 #   LOAD_WARN=<核数>  整机 1 分钟负载高于它（连续两轮）报 LOAD-HIGH
@@ -101,6 +102,7 @@ HEARTBEAT=${HEARTBEAT:-300}
 DEFAULT_REMOTE=${DEFAULT_REMOTE:-origin}
 DEFAULT_BRANCH=${DEFAULT_BRANCH:-main}
 WATCH_PRS=${WATCH_PRS:-1}
+EXTRA_REFS=${EXTRA_REFS:-}
 SELF_PANE=${SELF_PANE-${HERDR_PANE_ID:-}}
 LOADAVG_FILE=${LOADAVG_FILE:-/proc/loadavg}
 ncpu=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1)
@@ -341,6 +343,7 @@ for a in json.load(sys.stdin)["result"]["agents"]:
   # ---------- 撞号 ----------
   if [ -n "$MIGRATION_DIR$ADR_DIR" ]; then
     src=("${worktrees[@]}"); [ "$WATCH_PRS" = 1 ] && src+=(--prs)
+    [ -n "$EXTRA_REFS" ] && read -r -a _extra <<<"$EXTRA_REFS" && src+=("${_extra[@]}")
     if [ ${#src[@]} = 0 ]; then out=""; rc=0   # 没有在飞的 worktree、也不看 PR：没东西可扫（不带参数调它会默认 --prs）
     else out=$(cd "$REPO" && "$SCAN_COLLISIONS" --no-fetch "${src[@]}" 2>&1); rc=$?; fi
     if [ $rc = 9 ] || { [ $rc != 0 ] && [ $rc != 1 ]; }; then
